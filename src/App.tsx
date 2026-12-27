@@ -4,20 +4,21 @@ import {
   reportMarkdown,
   type Instrument,
   type QaReport,
+  type ReferenceKind,
   type SongData,
 } from "./audioQa";
 
 // Decode cache: re-running with the same file skips decodeAudioData.
-const decodeCache = new Map<string, { pcm: Float32Array; sr: number }>();
+const decodeCache = new Map<string, { pcm: Float32Array; sr: number; channels: Float32Array[] }>();
 function fileKey(f: File) { return f.name + ":" + f.size + ":" + f.lastModified; }
 
 // Single persistent worker so reference-chroma caching survives across runs.
 let qaWorker: Worker | null = null;
 let runSeq = 0;
 function runInWorker(
-  d: { pcm: Float32Array; sr: number },
-  r: { pcm: Float32Array; sr: number },
-  options: { songData: SongData | null; instrument: Instrument; allowTranspose: boolean; refCacheKey: string },
+  d: { pcm: Float32Array; sr: number; channels: Float32Array[] },
+  r: { pcm: Float32Array; sr: number; channels: Float32Array[] },
+  options: { songData: SongData | null; instrument: Instrument; allowTranspose: boolean; referenceKind: ReferenceKind; refCacheKey: string; draftChannels: Float32Array[]; draftMeta: { fileName: string; fileSizeBytes: number; channels: number } },
   onProgress: (step: string, pct: number) => void,
 ): Promise<QaReport> {
   if (typeof Worker === "undefined") {
@@ -58,7 +59,7 @@ function mixToMono(buffer: AudioBuffer): Float32Array {
   return out;
 }
 
-async function decodeFile(file: File): Promise<{ pcm: Float32Array; sr: number }> {
+async function decodeFile(file: File): Promise<{ pcm: Float32Array; sr: number; channels: Float32Array[] }> {
   const key = fileKey(file);
   const cached = decodeCache.get(key);
   if (cached) return cached;
@@ -66,7 +67,9 @@ async function decodeFile(file: File): Promise<{ pcm: Float32Array; sr: number }
   try {
     const raw = await file.arrayBuffer();
     const decoded = await ctx.decodeAudioData(raw.slice(0));
-    const out = { pcm: mixToMono(decoded), sr: decoded.sampleRate };
+    const channels: Float32Array[] = [];
+    for (let c = 0; c < decoded.numberOfChannels; c++) channels.push(decoded.getChannelData(c).slice());
+    const out = { pcm: mixToMono(decoded), sr: decoded.sampleRate, channels };
     decodeCache.set(key, out);
     while (decodeCache.size > 4) {
       const oldest = decodeCache.keys().next().value;
@@ -121,6 +124,7 @@ export default function App() {
   const [songFile, setSongFile] = useState<File | null>(null);
   const [instrument, setInstrument] = useState<Instrument>("acoustic");
   const [allowTranspose, setAllowTranspose] = useState(false);
+  const [referenceKind, setReferenceKind] = useState<ReferenceKind>("recording");
   const [busy, setBusy] = useState(false);
   const [step, setStep] = useState("");
   const [pct, setPct] = useState(0);
@@ -153,7 +157,10 @@ export default function App() {
         songData,
         instrument,
         allowTranspose,
+        referenceKind,
         refCacheKey: fileKey(reference),
+        draftChannels: d.channels,
+        draftMeta: { fileName: draft.name, fileSizeBytes: draft.size, channels: d.channels.length },
       }, (s, p) => {
         setStep(s);
         setPct(p);
@@ -196,7 +203,7 @@ export default function App() {
           </div>
           <div>
             <h1>Guitar Reel QA</h1>
-            <p>Cross-reference draft guitar audio against the real song — runs 100% locally in your browser</p>
+            <p>Cross-reference draft guitar audio against a real recording, tutorial, or the song — runs 100% locally in your browser</p>
           </div>
         </div>
       </header>
@@ -205,7 +212,7 @@ export default function App() {
         <h2>Inputs</h2>
         <div className="drops">
           <DropField label="Draft audio / video" hint="Drop .wav, .mp3, .mp4, or .m4a" accept={ACCEPT} file={draft} onFile={setDraft} />
-          <DropField label="Reference song" hint="Drop the real song audio" accept={ACCEPT} file={reference} onFile={setReference} />
+          <DropField label="Reference recording / tutorial / song" hint="Drop a recording or tutorial playthrough of the riff (trimmed to the riff is best), or the full song" accept={ACCEPT} file={reference} onFile={setReference} />
           <DropField label="song_data.json (optional)" hint="Exact bars, BPM, and tab timing" accept=".json,application/json" file={songFile} onFile={setSongFile} />
         </div>
 
@@ -217,12 +224,30 @@ export default function App() {
               </button>
             ))}
           </div>
+          <div className="pills" role="group" aria-label="Reference kind">
+            {([
+              ["recording", "Recording / tutorial"],
+              ["song", "Full song"],
+              ["synth", "Synth reference"],
+            ] as [ReferenceKind, string][]).map(([kind, label]) => (
+              <button key={kind} type="button" className={referenceKind === kind ? "pill on" : "pill"} onClick={() => setReferenceKind(kind)}>
+                {label}
+              </button>
+            ))}
+          </div>
           <label className="toggle">
             <input type="checkbox" checked={allowTranspose} onChange={(e) => setAllowTranspose(e.target.checked)} />
             Allow key transposition
           </label>
         </div>
 
+        <p className="muted">
+          The reference does not have to be a clean synth: a phone/Spotify recording or tutorial
+          playthrough works — grouping, phase, grid spacing and note order are judged against its
+          onset grid (lead-band emphasis, not source separation, so a buried lead in a full mix is
+          weaker evidence). Choose “Synth reference” only when the reference arrangement should
+          match the draft exactly.
+        </p>
         <button className="primary" type="button" disabled={!canRun} onClick={run}>
           {busy ? "Running Audio QA…" : "Run Audio QA"}
         </button>
@@ -244,6 +269,8 @@ export default function App() {
               <p>Matched reference window {report.matchedWindow.label}</p>
               <p>Key shift {report.keyShiftSemitones > 0 ? "+" : ""}{report.keyShiftSemitones} semitone{Math.abs(report.keyShiftSemitones) === 1 ? "" : "s"} · Tempo ratio {report.tempoRatio.toFixed(3)} · Confidence {Math.round(report.confidence * 100)}%</p>
               <p>Attacks/bar vs reference: {report.attackDensityRatio === null ? "n/a" : report.attackDensityRatio.toFixed(2) + "x"} · Drift {report.drift.slopeMsPerBar} ms/bar</p>
+              <p>Grid: {report.extra.grid.status}</p>
+              <p>Note sequence: {report.extra.sequence.status} · Delay: {report.extra.echo.status} · Tone: {report.extra.toneVsRef.brightness}</p>
             </div>
           </div>
 
@@ -290,6 +317,29 @@ export default function App() {
               <p className="muted">No bars fell below the similarity threshold.</p>
             )}
           </div>
+
+          {report.extra.sequence.mismatches.length > 0 && (
+            <div className="card">
+              <h2>Worst note-sequence slots</h2>
+              <ul className="flags">
+                {report.extra.sequence.mismatches.map((m) => (
+                  <li key={m.index}>
+                    <strong>{m.timeLabel}</strong>: expected {m.expected.join("/") || "?"} (reference),
+                    actual {m.actual.join("/") || "?"} (draft), score {m.score.toFixed(2)}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {report.warnings.length > 0 && (
+            <div className="card">
+              <h2>Warnings</h2>
+              <ul className="flags">
+                {report.warnings.map((w, i) => <li key={i}>{w}</li>)}
+              </ul>
+            </div>
+          )}
 
           {report.fixes.length > 0 && (
             <div className="card">

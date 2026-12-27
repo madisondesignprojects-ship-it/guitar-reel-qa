@@ -69,6 +69,7 @@ function run(name: string, draft: Float32Array, ref: Float32Array, extra: object
   const rep = analyzeAudioBuffers(draft, SR, ref, SR, { songData, instrument: "electric", ...extra });
   console.log(`\n[${name}] ${rep.result} score=${rep.score} align=${rep.alignmentScore} tempo=${rep.tempoRatio} keyShift=${rep.keyShiftSemitones} failingBars=${rep.failingBars} gates=${rep.failedGates} (${Date.now() - t0}ms)`);
   console.log("  bars:", rep.bars.map((b) => `${b.bar}:${b.score.toFixed(2)}${b.pass ? "" : "*"} atk=${b.draftAttacks}/${b.refAttacks} off=${b.localOffsetMs}`).join(" "), "density=", rep.attackDensityRatio, "conf=", rep.confidence);
+  console.log("  grid:", rep.extra.grid.status, "| seq:", rep.extra.sequence.status, "| echo:", rep.extra.echo.status, "| toneVsRef:", rep.extra.toneVsRef.brightness);
   if (rep.fixes.length) console.log("  fixes:", rep.fixes.join(" | ").slice(0, 400));
   return rep;
 }
@@ -119,6 +120,103 @@ const r8 = analyzeAudioBuffers(good, SR, longRef, SR, { songData, instrument: "e
 const ms = Date.now() - t0;
 console.log(`\n[long-ref 3min] ${r8.result} align=${r8.alignmentScore} window=${r8.matchedWindow.label} (${ms}ms)`);
 check("long reference analyzed < 20s", ms < 20000, ms + "ms");
+
+/** Render a single-note sequence (lead line) with harmonics + pick attack. */
+function renderNotes(midis: number[], opts: { ioi?: number; leadIn?: number; echoDelay?: number; echoVel?: number } = {}): Float32Array {
+  const ioi = opts.ioi ?? 0.25;
+  const leadIn = opts.leadIn ?? 3.0;
+  const total = leadIn + midis.length * ioi + 0.8;
+  const y = new Float32Array(Math.ceil(total * SR));
+  const addNote = (midi: number, t0: number, vel: number) => {
+    const f = freq(midi);
+    const dur = ioi + 0.35;
+    const start = Math.floor(t0 * SR);
+    const n = Math.floor(dur * SR);
+    for (let i = 0; i < n && start + i < y.length; i++) {
+      const t = i / SR;
+      const env = Math.exp(-t * 4.0) * Math.min(1, t * 200);
+      let s = Math.sin(2 * Math.PI * f * t)
+        + 0.6 * Math.sin(2 * Math.PI * f * 2 * t)
+        + 0.45 * Math.sin(2 * Math.PI * f * 3 * t)
+        + 0.35 * Math.sin(2 * Math.PI * f * 4 * t)
+        + 0.3 * Math.sin(2 * Math.PI * f * 6 * t)
+        + 0.25 * Math.sin(2 * Math.PI * f * 8 * t)
+        + 0.2 * Math.sin(2 * Math.PI * f * 12 * t)
+        + 0.15 * Math.sin(2 * Math.PI * f * 16 * t);
+      if (t < 0.015) s += (Math.random() * 2 - 1) * 0.4 * (1 - t / 0.015);
+      y[start + i] += s * env * 0.22 * vel;
+    }
+  };
+  midis.forEach((midi, i) => {
+    addNote(midi, leadIn + i * ioi, 1);
+    if (opts.echoDelay) addNote(midi, leadIn + i * ioi + opts.echoDelay, opts.echoVel ?? 0.35);
+  });
+  let peak = 0;
+  for (const v of y) peak = Math.max(peak, Math.abs(v));
+  if (peak > 0.9) for (let i = 0; i < y.length; i++) y[i] *= 0.9 / peak;
+  return y;
+}
+
+const gridSong = { bpm: 120, beats_per_bar: 4, intro_seconds: 3, notes: [] as { time: number }[] };
+function runGrid(name: string, draft: Float32Array, ref: Float32Array): QaReport {
+  const t0 = Date.now();
+  const rep = analyzeAudioBuffers(draft, SR, ref, SR, { songData: gridSong, instrument: "clean", referenceKind: "recording" });
+  console.log(`\n[${name}] ${rep.result} score=${rep.score} align=${rep.alignmentScore} tempo=${rep.tempoRatio} window=${rep.matchedWindow.label} gates=${rep.failedGates} (${Date.now() - t0}ms)`);
+  console.log("  grid:", rep.extra.grid.status, "| seq:", rep.extra.sequence.status, "| echo:", rep.extra.echo.status);
+  if (rep.fixes.length) console.log("  fixes:", rep.fixes.join(" | ").slice(0, 500));
+  return rep;
+}
+
+// Pedal-pedal-tap groups of 3 crossing barlines (Entombed-style), 16ths-ish grid.
+const TAPS = [65, 67, 69, 72, 74, 65, 67, 68];
+const groupSeq: number[] = [];
+const rotatedSeq: number[] = [];
+for (let g = 0; g < 16; g++) {
+  groupSeq.push(57, 58, TAPS[g % TAPS.length]);
+  rotatedSeq.push(TAPS[g % TAPS.length], 57, 58);
+}
+const groupRef = renderNotes(groupSeq, { ioi: 0.25, leadIn: 1.0 });
+
+// 9a. Correct grouping should PASS
+const r9a = runGrid("grouping-correct", renderNotes(groupSeq, { ioi: 0.25 }), groupRef);
+check("correct grouping passes", r9a.result === "PASS", r9a.failedGates.join(","));
+
+// 9b. Grouping rotation (tap-first) should FAIL phase/grouping/sequence
+const r9 = runGrid("grouping-rotation", renderNotes(rotatedSeq, { ioi: 0.25 }), groupRef);
+check("grouping rotation fails", r9.result === "FAIL" &&
+  r9.failedGates.some((g) => /phase|grouping|sequence/.test(g)), r9.failedGates.join(","));
+
+// 10. Half-speed grid (same notes, double spacing) should FAIL
+const r10 = runGrid("half-speed", renderNotes(groupSeq, { ioi: 0.5 }), groupRef);
+check("half-speed fails", r10.result === "FAIL" &&
+  r10.failedGates.some((g) => /grid tempo|tempo|sequence/.test(g)), r10.failedGates.join(","));
+
+// 11. Phase shift: whole grid 160 ms late vs beat 1 should FAIL phase
+const r11 = runGrid("phase-shift-160ms", renderNotes(groupSeq, { ioi: 0.25, leadIn: 3.16 }), groupRef);
+check("phase shift fails", r11.result === "FAIL" &&
+  r11.failedGates.some((g) => /phase/.test(g)), r11.failedGates.join(","));
+
+// 12. Within-bar note order permuted should FAIL sequence/note-order
+const orderRefNotes = [60, 64, 67, 71, 65, 69, 72, 76, 67, 71, 74, 79, 69, 72, 76, 81];
+const orderDraftNotes = orderRefNotes.slice();
+for (let b = 0; b < 4; b++) {
+  const tmp = orderDraftNotes[b * 4 + 1];
+  orderDraftNotes[b * 4 + 1] = orderDraftNotes[b * 4 + 2];
+  orderDraftNotes[b * 4 + 2] = tmp;
+}
+const r12 = runGrid("note-order-swap",
+  renderNotes(orderDraftNotes, { ioi: 0.5 }),
+  renderNotes(orderRefNotes, { ioi: 0.5, leadIn: 1.0 }));
+check("note-order swap fails", r12.result === "FAIL" &&
+  r12.failedGates.some((g) => /sequence|note order/.test(g)), r12.failedGates.join(","));
+
+// 13. Dotted delay echoes (weaker, off-grid) should be excluded and PASS
+const echoNotes = [60, 64, 67, 71, 65, 69, 72, 76, 67, 71, 74, 79, 69, 72, 76, 81];
+const r13 = runGrid("delay-echo",
+  renderNotes(echoNotes, { ioi: 0.5, echoDelay: 0.375, echoVel: 0.35 }),
+  renderNotes(echoNotes, { ioi: 0.5, leadIn: 1.0 }));
+check("delay echoes excluded and pass", r13.result === "PASS" && r13.extra.echo.draftEchoOnsets >= 3,
+  r13.failedGates.join(",") + " echoOnsets=" + r13.extra.echo.draftEchoOnsets + " delay=" + r13.extra.echo.draftDelayMs);
 
 console.log(failures ? `\n${failures} FAILURE(S)` : "\nALL TESTS PASS");
 process.exit(failures ? 1 : 0);

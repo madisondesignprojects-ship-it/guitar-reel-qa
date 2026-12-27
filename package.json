@@ -8,7 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "calibrate": "npx tsx scripts/calibrate.ts",
-    "test": "npx tsx scripts/test-synthetic.ts"
+    "test": "npx tsx scripts/test-synthetic.ts",
+    "test:entombed": "npx tsx scripts/test-entombed.ts"
   },
   "dependencies": {
     "react": "^19.3.1",
