@@ -7,6 +7,45 @@ import {
   type SongData,
 } from "./audioQa";
 
+// Decode cache: re-running with the same file skips decodeAudioData.
+const decodeCache = new Map<string, { pcm: Float32Array; sr: number }>();
+function fileKey(f: File) { return f.name + ":" + f.size + ":" + f.lastModified; }
+
+// Single persistent worker so reference-chroma caching survives across runs.
+let qaWorker: Worker | null = null;
+let runSeq = 0;
+function runInWorker(
+  d: { pcm: Float32Array; sr: number },
+  r: { pcm: Float32Array; sr: number },
+  options: { songData: SongData | null; instrument: Instrument; allowTranspose: boolean; refCacheKey: string },
+  onProgress: (step: string, pct: number) => void,
+): Promise<QaReport> {
+  if (typeof Worker === "undefined") {
+    return Promise.resolve(analyzeAudioBuffers(d.pcm, d.sr, r.pcm, r.sr, { ...options, onProgress }));
+  }
+  if (!qaWorker) {
+    qaWorker = new Worker(new URL("./qaWorker.ts", import.meta.url), { type: "module" });
+  }
+  const worker = qaWorker;
+  const id = ++runSeq;
+  return new Promise((resolve, reject) => {
+    const handler = (e: MessageEvent) => {
+      const msg = e.data as { type: string; id: number; step?: string; pct?: number; report?: QaReport; message?: string };
+      if (msg.id !== id) return;
+      if (msg.type === "progress") onProgress(msg.step ?? "", msg.pct ?? 0);
+      else if (msg.type === "result") { worker.removeEventListener("message", handler); resolve(msg.report as QaReport); }
+      else if (msg.type === "error") { worker.removeEventListener("message", handler); reject(new Error(msg.message)); }
+    };
+    worker.addEventListener("message", handler);
+    // Copy buffers: structured clone without transfer keeps the decode cache valid.
+    worker.postMessage({
+      type: "run", id,
+      draftPcm: d.pcm, draftSr: d.sr, refPcm: r.pcm, refSr: r.sr,
+      options,
+    });
+  });
+}
+
 const ACCEPT = ".wav,.mp3,.mp4,.m4a,audio/*,video/mp4";
 
 function mixToMono(buffer: AudioBuffer): Float32Array {
@@ -20,11 +59,21 @@ function mixToMono(buffer: AudioBuffer): Float32Array {
 }
 
 async function decodeFile(file: File): Promise<{ pcm: Float32Array; sr: number }> {
+  const key = fileKey(file);
+  const cached = decodeCache.get(key);
+  if (cached) return cached;
   const ctx = new AudioContext();
   try {
     const raw = await file.arrayBuffer();
     const decoded = await ctx.decodeAudioData(raw.slice(0));
-    return { pcm: mixToMono(decoded), sr: decoded.sampleRate };
+    const out = { pcm: mixToMono(decoded), sr: decoded.sampleRate };
+    decodeCache.set(key, out);
+    while (decodeCache.size > 4) {
+      const oldest = decodeCache.keys().next().value;
+      if (oldest === undefined) break;
+      decodeCache.delete(oldest);
+    }
+    return out;
   } finally {
     await ctx.close();
   }
@@ -100,15 +149,14 @@ export default function App() {
       if (songFile) {
         songData = JSON.parse(await songFile.text()) as SongData;
       }
-      await new Promise((res) => setTimeout(res, 20));
-      const result = analyzeAudioBuffers(d.pcm, d.sr, r.pcm, r.sr, {
+      const result = await runInWorker(d, r, {
         songData,
         instrument,
         allowTranspose,
-        onProgress: (s, p) => {
-          setStep(s);
-          setPct(p);
-        },
+        refCacheKey: fileKey(reference),
+      }, (s, p) => {
+        setStep(s);
+        setPct(p);
       });
       setReport(result);
     } catch (err) {
@@ -194,7 +242,8 @@ export default function App() {
             <div>
               <div className="score">{report.score} <span>/ 100</span></div>
               <p>Matched reference window {report.matchedWindow.label}</p>
-              <p>Key shift {report.keyShiftSemitones > 0 ? "+" : ""}{report.keyShiftSemitones} semitone{Math.abs(report.keyShiftSemitones) === 1 ? "" : "s"} · Tempo ratio {report.tempoRatio.toFixed(3)}</p>
+              <p>Key shift {report.keyShiftSemitones > 0 ? "+" : ""}{report.keyShiftSemitones} semitone{Math.abs(report.keyShiftSemitones) === 1 ? "" : "s"} · Tempo ratio {report.tempoRatio.toFixed(3)} · Confidence {Math.round(report.confidence * 100)}%</p>
+              <p>Attacks/bar vs reference: {report.attackDensityRatio === null ? "n/a" : report.attackDensityRatio.toFixed(2) + "x"} · Drift {report.drift.slopeMsPerBar} ms/bar</p>
             </div>
           </div>
 
@@ -222,7 +271,7 @@ export default function App() {
             <h2>Bar-by-bar</h2>
             <div className="strip">
               {report.bars.map((b) => (
-                <div key={b.bar} className={"cell " + b.level} title={"Bar " + b.bar + " " + b.startLabel}>
+                <div key={b.bar} className={"cell " + b.level} title={"Bar " + b.bar + " " + b.startLabel + " expected " + b.expectedNotes.join("/") + " actual " + b.actualNotes.join("/") + " attacks " + b.draftAttacks + "/" + b.refAttacks}>
                   <strong>{b.bar}</strong>
                   <span>{Math.round(b.score * 100)}%</span>
                   <em>{b.startLabel}</em>

@@ -25,7 +25,7 @@ export interface SongData {
   bpm?: number;
   beats_per_bar?: number;
   time_signature?: string;
-  notes?: { time?: number }[];
+  notes?: { time?: number; midi?: number; pitch?: string; fret?: number; string?: number }[];
   title?: string;
   key?: string;
 }
@@ -35,6 +35,8 @@ export interface AnalyzeOptions {
   instrument?: Instrument | null;
   allowTranspose?: boolean;
   onProgress?: (step: string, pct: number) => void;
+  /** Cache key for reference chroma (e.g. file name+size+mtime); enables reuse across runs in a worker. */
+  refCacheKey?: string;
 }
 
 export interface BarResult {
@@ -48,6 +50,16 @@ export interface BarResult {
   pass: boolean;
   level: "green" | "amber" | "red";
   note: string;
+  /** Dominant pitch classes in the reference bar (expected) vs draft bar (actual). */
+  expectedNotes: string[];
+  actualNotes: string[];
+  /** Local timing offset of best-matching reference window, ms (positive = draft late). */
+  localOffsetMs: number;
+  /** Onset (attack) counts in this bar, draft vs reference. */
+  draftAttacks: number;
+  refAttacks: number;
+  attackRatio: number | null;
+  confidence: number;
 }
 
 export interface GateResult {
@@ -75,6 +87,12 @@ export interface QaReport {
   warnings: string[];
   fixes: string[];
   thresholds: typeof TH;
+  /** 0..1 confidence in the alignment/verdict (score margin, bar agreement, onset evidence). */
+  confidence: number;
+  /** Median per-bar local offset and drift slope, ms and ms/bar. */
+  drift: { medianOffsetMs: number; slopeMsPerBar: number };
+  /** Median draft/reference attacks-per-bar ratio (repeated-attack density). */
+  attackDensityRatio: number | null;
 }
 
 function progress(opts: AnalyzeOptions | undefined, step: string, pct: number) {
@@ -152,20 +170,36 @@ function reflectIndex(i: number, n: number): number {
 }
 
 function medianOf(buf: Float64Array, k: number): number {
-  for (let i = 1; i < k; i++) {
-    const v = buf[i];
-    let j = i - 1;
-    while (j >= 0 && buf[j] > v) {
-      buf[j + 1] = buf[j];
-      j--;
+  // Quickselect for the median: O(k) average instead of O(k^2) insertion sort.
+  // HPSS calls this per spectrogram pixel, so this dominates long-reference cost.
+  const target = k >> 1;
+  let lo = 0;
+  let hi = k - 1;
+  while (lo < hi) {
+    const pivot = buf[(lo + hi) >> 1];
+    let i = lo;
+    let j = hi;
+    while (i <= j) {
+      while (buf[i] < pivot) i++;
+      while (buf[j] > pivot) j--;
+      if (i <= j) {
+        const tmp = buf[i]; buf[i] = buf[j]; buf[j] = tmp;
+        i++; j--;
+      }
     }
-    buf[j + 1] = v;
+    if (target <= j) hi = j;
+    else if (target >= i) lo = i;
+    else break;
   }
-  return buf[k >> 1];
+  return buf[target];
 }
 
 export function resample(input: Float32Array, fromSr: number, toSr: number): Float32Array {
   if (Math.abs(fromSr - toSr) < 1e-6) return input;
+  if (Math.abs(fromSr / toSr - 2) < 1e-9) {
+    // Exact 2:1 (44.1 kHz -> 22.05 kHz): FIR decimation, ~10x faster than sinc.
+    return Float32Array.from(down2(Float64Array.from(input)));
+  }
   const ratio = fromSr / toSr;
   const outLen = Math.max(1, Math.round(input.length * toSr / fromSr));
   const out = new Float32Array(outLen);
@@ -314,6 +348,34 @@ function istft(spec: Stft, nFft: number, hop: number, length: number): Float32Ar
   return y;
 }
 
+/** Sliding-window median with a maintained sorted window (native memmove). */
+function medianFilter1D(input: Float64Array, kernel: number, out: Float64Array, outOffset: number, outStride: number) {
+  const n = input.length;
+  const rad = (kernel - 1) >> 1;
+  const sorted = new Float64Array(kernel);
+  for (let k = 0; k < kernel; k++) sorted[k] = input[reflectIndex(k - rad, n)];
+  sorted.sort();
+  const removeAdd = (removeVal: number, addVal: number) => {
+    // remove one instance of removeVal
+    let lo = 0, hi = kernel - 1;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (sorted[mid] < removeVal) lo = mid + 1; else hi = mid; }
+    let idx = lo;
+    while (idx < kernel - 1 && sorted[idx] !== removeVal) idx++;
+    sorted.copyWithin(idx, idx + 1);
+    // insert addVal into sorted[0..kernel-2]
+    lo = 0; hi = kernel - 2;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (sorted[mid] < addVal) lo = mid + 1; else hi = mid - 1; }
+    sorted.copyWithin(lo + 1, lo, kernel - 1);
+    sorted[lo] = addVal;
+  };
+  for (let t = 0; t < n; t++) {
+    out[outOffset + t * outStride] = sorted[rad];
+    if (t + 1 < n) {
+      removeAdd(input[reflectIndex(t - rad, n)], input[reflectIndex(t + rad + 1, n)]);
+    }
+  }
+}
+
 function harmonicSeparate(y: Float32Array): Float32Array {
   const nFft = 2048;
   const hop = 512;
@@ -324,24 +386,14 @@ function harmonicSeparate(y: Float32Array): Float32Array {
   const rad = (kernel - 1) >> 1;
   const harm = new Float64Array(nBins * nFrames);
   const perc = new Float64Array(nBins * nFrames);
-  const buf = new Float64Array(kernel);
+  // Harmonic: median along time per bin. Percussive: median along frequency per frame.
+  const binRow = new Float64Array(nFrames);
   for (let b = 0; b < nBins; b++) {
-    for (let t = 0; t < nFrames; t++) {
-      for (let k = -rad; k <= rad; k++) {
-        const tt = reflectIndex(t + k, nFrames);
-        buf[k + rad] = spec.mag[tt][b];
-      }
-      harm[b * nFrames + t] = medianOf(buf, kernel);
-    }
+    for (let t = 0; t < nFrames; t++) binRow[t] = spec.mag[t][b];
+    medianFilter1D(binRow, kernel, harm, b * nFrames, 1);
   }
   for (let t = 0; t < nFrames; t++) {
-    for (let b = 0; b < nBins; b++) {
-      for (let k = -rad; k <= rad; k++) {
-        const bb = reflectIndex(b + k, nBins);
-        buf[k + rad] = spec.mag[t][bb];
-      }
-      perc[b * nFrames + t] = medianOf(buf, kernel);
-    }
+    medianFilter1D(spec.mag[t], kernel, perc, t, nFrames);
   }
   const margin = 2.0;
   const power = 2.0;
@@ -381,18 +433,17 @@ function down2(x: Float64Array): Float64Array {
     sum += h[i];
   }
   for (let i = 0; i < N; i++) h[i] /= sum;
-  const filtered = new Float64Array(x.length);
   const rad = (N - 1) / 2;
-  for (let i = 0; i < x.length; i++) {
+  const out = new Float64Array(Math.ceil(x.length / 2));
+  for (let i = 0; i < out.length; i++) {
+    const center = i * 2;
     let s = 0;
     for (let k = 0; k < N; k++) {
-      const j = i + k - rad;
+      const j = center + k - rad;
       if (j >= 0 && j < x.length) s += x[j] * h[k];
     }
-    filtered[i] = s;
+    out[i] = s;
   }
-  const out = new Float64Array(Math.ceil(x.length / 2));
-  for (let i = 0; i < out.length; i++) out[i] = filtered[i * 2] ?? 0;
   return out;
 }
 
@@ -411,6 +462,12 @@ function cqtChroma(y: Float32Array): Float64Array[] {
   for (let oct = 0; oct < nOctaves; oct++) {
     const hi = nBins - oct * bpo;
     const lo = hi - bpo;
+    // Pad once per octave (max kernel half-length) instead of copying the
+    // whole signal for every one of the 36 bins.
+    const fLo = fmin * 2 ** (lo / bpo);
+    const maxHalf = Math.ceil(Q * srOct / fLo / 2) + 2;
+    const paddedOct = new Float64Array(yOct.length + 2 * maxHalf + 8);
+    paddedOct.set(yOct, maxHalf);
     for (let k = lo; k < hi; k++) {
       const f = fmin * 2 ** (k / bpo);
       let N = Math.ceil(Q * srOct / f);
@@ -429,10 +486,10 @@ function cqtChroma(y: Float32Array): Float64Array[] {
         sinT[i] = (win[i] * Math.sin(ang)) / (wsum + 1e-12);
       }
       const scale = Math.sqrt(Q * srOct / f);
-      const padded = new Float64Array(yOct.length + half + N + 8);
-      padded.set(yOct, half);
+      const padded = paddedOct;
+      const padOff = maxHalf - half;
       for (let t = 0; t < nFrames; t++) {
-        const start = t * hopOct;
+        const start = t * hopOct + padOff;
         let re = 0;
         let im = 0;
         for (let i = 0; i < N; i++) {
@@ -512,23 +569,104 @@ function slideScores(D: Float64Array[], Cr: Float64Array[]): Float64Array | null
 
 interface AlignHit { score: number; shift: number; rate: number; k: number }
 
+function downsampleChroma(C: Float64Array[], factor: number): Float64Array[] {
+  const n = Math.floor(C[0].length / factor);
+  const out = Array.from({ length: 12 }, () => new Float64Array(n));
+  for (let i = 0; i < n; i++) {
+    for (let c = 0; c < 12; c++) {
+      let sum = 0;
+      for (let j = 0; j < factor; j++) sum += C[c][i * factor + j];
+      out[c][i] = sum / factor;
+    }
+  }
+  // Renormalize frames to unit length so scores stay comparable to full-res.
+  for (let i = 0; i < n; i++) {
+    let norm = 0;
+    for (let c = 0; c < 12; c++) norm += out[c][i] * out[c][i];
+    norm = Math.sqrt(norm) + 1e-9;
+    for (let c = 0; c < 12; c++) out[c][i] /= norm;
+  }
+  return out;
+}
+
+function slideScoreAt(D: Float64Array[], Cr: Float64Array[], k: number): number {
+  const m = D[0].length;
+  let s = 0;
+  for (let c = 0; c < 12; c++) {
+    const ref = Cr[c];
+    const d = D[c];
+    for (let i = 0; i < m; i++) s += ref[k + i] * d[i];
+  }
+  return s / m;
+}
+
+/**
+ * Coarse-to-fine alignment. The original exhaustive search (12 shifts x 53 rates
+ * x full slide over the reference) took ~80 s on a 3-minute reference. Stage 1
+ * searches all shifts/rates on 8x-downsampled chroma; stage 2 refines the best
+ * hypotheses (plus the best unshifted one, needed for the transposition margin)
+ * at full resolution over a local window and rate neighborhood.
+ */
 function align(Cd: Float64Array[], Cr: Float64Array[], rates: number[]): Map<number, AlignHit> {
-  const best = new Map<number, AlignHit>();
-  const n = Cd[0].length;
-  for (let s = 0; s < 12; s++) {
-    const D0 = rollChroma(Cd, s);
-    for (const rate of rates) {
-      const D = resampleChromaRate(D0, rate);
-      void n;
-      const sims = slideScores(D, Cr);
-      if (!sims) continue;
-      let k = 0;
-      let sc = -Infinity;
-      for (let i = 0; i < sims.length; i++) {
-        if (sims[i] > sc) { sc = sims[i]; k = i; }
+  const factor = Cr[0].length > 4000 ? 8 : Cr[0].length > 1600 ? 4 : 1;
+  const hypotheses: AlignHit[] = [];
+  if (factor === 1) {
+    for (let s = 0; s < 12; s++) {
+      const D0 = rollChroma(Cd, s);
+      for (const rate of rates) {
+        const sims = slideScores(resampleChromaRate(D0, rate), Cr);
+        if (!sims) continue;
+        let k = 0;
+        for (let i = 1; i < sims.length; i++) if (sims[i] > sims[k]) k = i;
+        hypotheses.push({ score: sims[k], shift: s, rate, k });
       }
-      const prev = best.get(s);
-      if (!prev || sc > prev.score) best.set(s, { score: sc, shift: s, rate, k });
+    }
+  } else {
+    const CdC = downsampleChroma(Cd, factor);
+    const CrC = downsampleChroma(Cr, factor);
+    const coarseRates = rates.filter((r) => Math.abs(r * 100 - Math.round(r * 25) * 4) < 1e-9);
+    for (let s = 0; s < 12; s++) {
+      const D0 = rollChroma(CdC, s);
+      for (const rate of coarseRates.length ? coarseRates : rates) {
+        const sims = slideScores(resampleChromaRate(D0, rate), CrC);
+        if (!sims) continue;
+        let k = 0;
+        for (let i = 1; i < sims.length; i++) if (sims[i] > sims[k]) k = i;
+        hypotheses.push({ score: sims[k], shift: s, rate, k: k * factor });
+      }
+    }
+  }
+  hypotheses.sort((a, b) => b.score - a.score);
+  // Keep top hypotheses with distinct (shift, coarse position), always including best shift-0.
+  const picked: AlignHit[] = [];
+  const seen = new Set<string>();
+  for (const h of hypotheses) {
+    const key = h.shift + ":" + Math.round(h.k / (FPS * 2));
+    if (seen.has(key)) continue;
+    seen.add(key);
+    picked.push(h);
+    if (picked.length >= 8) break;
+  }
+  const bestShift0 = hypotheses.find((h) => h.shift === 0);
+  if (bestShift0 && !picked.includes(bestShift0)) picked.push(bestShift0);
+
+  const best = new Map<number, AlignHit>();
+  for (const h of picked) {
+    const D0 = rollChroma(Cd, h.shift);
+    const rateLo = Math.max(rates[0], h.rate - 0.03);
+    const rateHi = Math.min(rates[rates.length - 1], h.rate + 0.03);
+    for (let rate = rateLo; rate <= rateHi + 1e-9; rate += 0.01) {
+      const r = Math.round(rate * 100) / 100;
+      const D = resampleChromaRate(D0, r);
+      const maxK = Cr[0].length - D[0].length;
+      if (maxK < 0) continue;
+      const kLo = Math.max(0, Math.min(maxK, factor === 1 ? h.k : h.k - factor * 2));
+      const kHi = Math.max(kLo, Math.min(maxK, factor === 1 ? h.k : h.k + factor * 2));
+      for (let k = kLo; k <= kHi; k++) {
+        const sc = slideScoreAt(D, Cr, k);
+        const prev = best.get(h.shift);
+        if (!prev || sc > prev.score) best.set(h.shift, { score: sc, shift: h.shift, rate: r, k });
+      }
     }
   }
   return best;
@@ -588,41 +726,63 @@ function refineOffset(Cd: Float64Array[], Cr: Float64Array[], lead: number, refS
   return bestOff;
 }
 
-function onsetEnvelope(y: Float32Array, hop: number): Float64Array {
-  const nFft = 2048;
+function onsetEnvelope(y: Float32Array, hop: number): { env: Float64Array; energy: Float64Array } {
+  // 1024-pt window (~46 ms at 22.05 kHz): the old 2048 window smeared each
+  // attack into a second flux peak ~100 ms later, double-counting onsets.
+  const nFft = 1024;
   const spec = stft(y, nFft, hop);
   const env = new Float64Array(spec.nFrames);
+  const energy = new Float64Array(spec.nFrames);
+  for (let t = 0; t < spec.nFrames; t++) {
+    let e = 0;
+    for (let k = 0; k < spec.nBins; k++) e += spec.mag[t][k] * spec.mag[t][k];
+    energy[t] = Math.sqrt(e);
+  }
   for (let t = 1; t < spec.nFrames; t++) {
     let s = 0;
     for (let k = 0; k < spec.nBins; k++) {
-      const d = spec.mag[t][k] - spec.mag[t - 1][k];
+      // Log-magnitude flux: linear flux is dominated by low-frequency energy
+      // (bass/kick), which masks guitar pick attacks in a full mix.
+      const d = Math.log1p(spec.mag[t][k] * 20) - Math.log1p(spec.mag[t - 1][k] * 20);
       if (d > 0) s += d;
     }
     env[t] = s;
   }
-  return env;
+  return { env, energy };
 }
 
-function detectOnsets(y: Float32Array, sr: number, hop: number): number[] {
-  const env = onsetEnvelope(y, hop);
+export function detectOnsets(y: Float32Array, sr: number, hop: number): number[] {
+  const { env, energy } = onsetEnvelope(y, hop);
   let mx = 0;
   for (let i = 0; i < env.length; i++) if (env[i] > mx) mx = env[i];
   if (mx <= 0) return [];
   const norm = Array.from(env, (v) => v / mx);
   const onsets: number[] = [];
-  const wait = Math.max(1, Math.round(0.03 * sr / hop));
+  // 130 ms refractory: spectral flux echoes ~100 ms after a sharp attack;
+  // shorter waits double-count every strum (verified on synthetic audio).
+  const wait = Math.max(1, Math.round(0.13 * sr / hop));
   let last = -wait;
-  const win = 3;
+  // Adaptive threshold: local median + margin over a ~0.5 s window, so quiet
+  // passages and loud choruses use the same relative bar.
+  const win = Math.max(4, Math.round(0.25 * sr / hop));
+  const sortedWin: number[] = [];
   for (let i = 1; i < norm.length - 1; i++) {
-    let local = 0;
-    let cnt = 0;
-    for (let k = Math.max(0, i - win); k <= Math.min(norm.length - 1, i + win); k++) {
-      local += norm[k];
-      cnt++;
-    }
-    const mean = local / cnt;
-    if (norm[i] > norm[i - 1] && norm[i] >= norm[i + 1] && norm[i] > mean + 0.02 && norm[i] > 0.05 && i - last >= wait) {
-      onsets.push((i * hop) / sr);
+    if (norm[i] <= norm[i - 1] || norm[i] < norm[i + 1] || norm[i] <= 0.04 || i - last < wait) continue;
+    sortedWin.length = 0;
+    for (let k = Math.max(0, i - win); k <= Math.min(norm.length - 1, i + win); k++) sortedWin.push(norm[k]);
+    sortedWin.sort((a, b) => a - b);
+    const med = sortedWin[sortedWin.length >> 1];
+    // Energy-rise gate: chord beating / decay flutter creates flux peaks with
+    // no actual loudness jump; a real pick attack gets louder within ~25 ms.
+    const eBefore = energy[Math.max(0, i - 2)];
+    const eAfter = energy[Math.min(energy.length - 1, i + 2)];
+    const energyRise = eAfter > eBefore * 1.12;
+    if (norm[i] > med * 1.8 + 0.02 && (energyRise || norm[i] > 0.4)) {
+      // Parabolic interpolation for sub-frame onset timing.
+      const a = norm[i - 1], b = norm[i], c = norm[i + 1];
+      const denom = a - 2 * b + c;
+      const frac = denom !== 0 ? Math.max(-1, Math.min(1, (0.5 * (a - c)) / denom)) : 0;
+      onsets.push(((i + frac) * hop) / sr);
       last = i;
     }
   }
@@ -673,6 +833,46 @@ function preemphasis(y: Float32Array): Float32Array {
   out[0] = y[0];
   for (let i = 1; i < y.length; i++) out[i] = y[i] - 0.97 * y[i - 1];
   return out;
+}
+
+/** Ungated K-weighted integrated loudness (BS.1770 pre-filter + RLB), mono. */
+function kWeightedLufs(y: Float32Array, sr: number): number | null {
+  if (!y.length) return null;
+  // Stage 1: high shelf (pre-filter), Stage 2: high-pass (RLB). Coefficients
+  // derived from the BS.1770 analog prototypes via bilinear transform.
+  const shelf = (f0: number, G: number, Q: number) => {
+    const K = Math.tan((Math.PI * f0) / sr);
+    const Vh = Math.pow(10, G / 20);
+    const Vb = Math.pow(Vh, 0.4996667741545416);
+    const a0 = 1 + K / Q + K * K;
+    return {
+      b: [(Vh + (Vb * K) / Q + K * K) / a0, (2 * (K * K - Vh)) / a0, (Vh - (Vb * K) / Q + K * K) / a0],
+      a: [1, (2 * (K * K - 1)) / a0, (1 - K / Q + K * K) / a0],
+    };
+  };
+  const hp = (f0: number, Q: number) => {
+    const K = Math.tan((Math.PI * f0) / sr);
+    const a0 = 1 + K / Q + K * K;
+    return { b: [1 / a0, -2 / a0, 1 / a0], a: [1, (2 * (K * K - 1)) / a0, (1 - K / Q + K * K) / a0] };
+  };
+  const stages = [shelf(1681.974450955533, 3.999843853973347, 0.7071752369554196), hp(38.13547087602444, 0.5003270373238773)];
+  let sig: Float64Array = Float64Array.from(y);
+  for (const st of stages) {
+    const out = new Float64Array(sig.length);
+    let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    for (let i = 0; i < sig.length; i++) {
+      const x0 = sig[i];
+      const y0 = st.b[0] * x0 + st.b[1] * x1 + st.b[2] * x2 - st.a[1] * y1 - st.a[2] * y2;
+      out[i] = y0;
+      x2 = x1; x1 = x0; y2 = y1; y1 = y0;
+    }
+    sig = out;
+  }
+  let ms = 0;
+  for (let i = 0; i < sig.length; i++) ms += sig[i] * sig[i];
+  ms /= sig.length;
+  if (ms <= 0) return null;
+  return Math.round((-0.691 + 10 * Math.log10(ms)) * 10) / 10;
 }
 
 function toneMetrics(y: Float32Array, sr: number) {
@@ -761,9 +961,20 @@ function toneMetrics(y: Float32Array, sr: number) {
     sq += y[i] * y[i];
   }
   const clipFrac = y.length ? clip / y.length : 0;
-  const peakDb = peak > 0 ? 20 * Math.log10(peak) : null;
-  const rmsDb = y.length && sq > 0 ? 10 * Math.log10(sq / y.length) : null;
-  const approxLufs = rmsDb === null ? null : rmsDb - 0.7;
+  // True-peak estimate: cubic interpolation between samples (inter-sample peaks
+  // can exceed sample peak by >1 dB after lossy encoding / resampling).
+  let truePeak = peak;
+  for (let i = 1; i < y.length - 2; i++) {
+    if (Math.abs(y[i]) < peak * 0.7) continue;
+    const y0 = y[i - 1], y1 = y[i], y2 = y[i + 1], y3 = y[i + 2];
+    for (const t of [0.25, 0.5, 0.75]) {
+      const v = 0.5 * ((2 * y1) + (-y0 + y2) * t + (2 * y0 - 5 * y1 + 4 * y2 - y3) * t * t + (-y0 + 3 * y1 - 3 * y2 + y3) * t * t * t);
+      if (Math.abs(v) > truePeak) truePeak = Math.abs(v);
+    }
+  }
+  const peakDb = truePeak > 0 ? 20 * Math.log10(truePeak) : null;
+  void sq;
+  const approxLufs = kWeightedLufs(y, sr);
 
   const rms = rmsFrames(y, 2048, 512);
   let rmax = 0;
@@ -821,6 +1032,33 @@ function overallScore(args: {
   return Math.max(0, Math.min(100, Math.round(score)));
 }
 
+const refChromaCache = new Map<string, Float64Array[]>();
+function referenceChroma(yr: Float32Array, key?: string): Float64Array[] {
+  if (!key) return cqtChroma(yr);
+  const hit = refChromaCache.get(key);
+  if (hit) return hit;
+  const chroma = cqtChroma(yr);
+  refChromaCache.set(key, chroma);
+  while (refChromaCache.size > 2) {
+    const oldest = refChromaCache.keys().next().value;
+    if (oldest === undefined) break;
+    refChromaCache.delete(oldest);
+  }
+  return chroma;
+}
+
+const PC_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+function dominantPcs(v: Float64Array): string[] {
+  let mx = 0;
+  for (let c = 0; c < 12; c++) if (v[c] > mx) mx = v[c];
+  if (mx <= 0) return [];
+  const idx = Array.from({ length: 12 }, (_, c) => c)
+    .filter((c) => v[c] >= mx * 0.55)
+    .sort((a, b) => v[b] - v[a])
+    .slice(0, 4);
+  return idx.map((c) => PC_NAMES[c]);
+}
+
 export function analyzeAudioBuffers(
   draftPcm: Float32Array,
   draftSr: number,
@@ -843,7 +1081,7 @@ export function analyzeAudioBuffers(
   const lead = musicStart(yd);
   const CdFull = cqtChroma(yd);
   progress(options, "Aligning to reference", 55);
-  const Cr = cqtChroma(yr);
+  const Cr = referenceChroma(yr, options.refCacheKey);
   const leadFrame = Math.round(lead * FPS);
   const Cd = sliceChroma(CdFull, Math.min(leadFrame, Math.max(0, CdFull[0].length - 1)));
 
@@ -885,6 +1123,9 @@ export function analyzeAudioBuffers(
   progress(options, "Scoring bars", 72);
   const D = rollChroma(CdFull, shift);
   const end = musicEnd(yd);
+  const draftOnsets = detectOnsets(yd, SR, 256);
+  const refOnsets = detectOnsets(yr, SR, 256);
+  const countIn = (onsets: number[], a: number, b: number) => onsets.filter((o) => o >= a && o < b).length;
   const bars: BarResult[] = [];
   let t = lead;
   let b = 0;
@@ -900,14 +1141,31 @@ export function analyzeAudioBuffers(
     const qSigned = q <= 6 ? q : q - 12;
     const tEnd = Math.min(t + bar, yd.length / SR);
     const ok = s >= TH.bar_min;
+    const expectedNotes = dominantPcs(rv);
+    const actualNotes = dominantPcs(dv);
+    // Local timing: best reference offset within +/-0.3 s of the aligned window.
+    let localOffsetMs = 0;
+    {
+      let bestLocal = s;
+      for (let off = -0.3; off <= 0.301; off += 0.05) {
+        if (Math.abs(off) < 1e-9) continue;
+        const cand = cosine(dv, segMean(Cr, r0 + off, r0 + off + bar));
+        if (cand > bestLocal + 0.02) { bestLocal = cand; localOffsetMs = Math.round(off * 1000); }
+      }
+    }
+    const draftAttacks = countIn(draftOnsets, t, t + bar);
+    const refAttacks = countIn(refOnsets, r0, r0 + bar);
+    const attackRatio = refAttacks > 0 ? Math.round((draftAttacks / refAttacks) * 100) / 100 : null;
     let note = "";
     if (!ok) {
+      const names = "expected (reference) " + (expectedNotes.join("/") || "?") +
+        ", actual (draft) " + (actualNotes.join("/") || "?");
       if (qSigned !== 0 && Math.max(...shifts) >= TH.bar_min) {
         note = "harmony matches the reference only when shifted " + (qSigned > 0 ? "+" : "") + qSigned +
           " semitones — wrong chord/notes (off by " + Math.abs(qSigned) + " semitone" + (Math.abs(qSigned) !== 1 ? "s" : "") +
-          "); re-check this bar's frets against the tab";
+          "); " + names + "; re-check this bar's frets against the tab";
       } else {
-        note = "notes/chord in this bar do not match the reference; re-check frets and chord against the real song";
+        note = "notes/chord in this bar do not match the reference; " + names + "; re-check frets and chord against the real song";
       }
     }
     const level: BarResult["level"] = !ok ? "red" : s < TH.bar_min + 0.05 ? "amber" : "green";
@@ -922,6 +1180,13 @@ export function analyzeAudioBuffers(
       pass: ok,
       level,
       note,
+      expectedNotes,
+      actualNotes,
+      localOffsetMs,
+      draftAttacks,
+      refAttacks,
+      attackRatio,
+      confidence: Math.round(Math.max(0, Math.min(1, (s - 0.4) / 0.6)) * 100) / 100,
     });
     t += bar;
     b++;
@@ -931,6 +1196,34 @@ export function analyzeAudioBuffers(
     fails.push("Gate 2 bars");
     for (const x of bad) {
       fixes.push("Bar " + x.bar + " (" + x.startLabel + "–" + x.endLabel + ", score " + x.score.toFixed(2) + "): " + x.note + ".");
+    }
+  }
+
+  // Repeated-attack density (Gate 0 spec): strums/attacks per bar, draft vs reference.
+  const densityRatios = bars.map((x) => x.attackRatio).filter((r): r is number => r !== null);
+  const attackDensityRatio = densityRatios.length >= 2 ? median(densityRatios) : null;
+  if (attackDensityRatio !== null && (attackDensityRatio > 1.67 || attackDensityRatio < 0.6)) {
+    fails.push("Gate 3 attack density");
+    fixes.push(
+      "Attack density: draft has about " + attackDensityRatio.toFixed(1) + "x the attacks per bar of the reference (" +
+      bars.map((x) => "bar " + x.bar + ": " + x.draftAttacks + " vs " + x.refAttacks).join(", ") +
+      "). Check repeated strums/notes — the tab may be arpeggiating a held chord or missing repeated attacks.",
+    );
+  }
+  // Drift: per-bar local offsets should stay near zero with no steady slope.
+  const offsets = bars.map((x) => x.localOffsetMs);
+  const medianOffsetMs = offsets.length ? (median(offsets) ?? 0) : 0;
+  let slopeMsPerBar = 0;
+  if (bars.length >= 3) {
+    const n = bars.length;
+    const mx = (n - 1) / 2;
+    const my = offsets.reduce((a, v) => a + v, 0) / n;
+    let num = 0, den = 0;
+    offsets.forEach((v, i) => { num += (i - mx) * (v - my); den += (i - mx) * (i - mx); });
+    slopeMsPerBar = den > 0 ? Math.round((num / den) * 10) / 10 : 0;
+    if (Math.abs(slopeMsPerBar) > 40) {
+      warns.push("Timing drift: bars slide about " + Math.abs(slopeMsPerBar).toFixed(0) + " ms/bar " +
+        (slopeMsPerBar > 0 ? "later" : "earlier") + " against the reference — tempo may be slightly off even if the overall ratio passes.");
     }
   }
 
@@ -996,6 +1289,11 @@ export function analyzeAudioBuffers(
 
   progress(options, "Checking tone", 90);
   const tm = toneMetrics(ydNative, draftSr);
+  const refSeg = yr.slice(Math.max(0, Math.floor(refStart * SR)), Math.min(yr.length, Math.floor((refStart + (end - lead)) * SR)));
+  const tmRef = refSeg.length > SR ? toneMetrics(refSeg, SR) : null;
+  if (tmRef && tm.above3kDb < tmRef.above3kDb - 12) {
+    warns.push("Tone vs reference: draft is much darker than the reference above 3 kHz (" + tm.above3kDb + " dB vs " + tmRef.above3kDb + " dB).");
+  }
   const toneBad: string[] = [];
   if (tm.above3kDb < TH.above3k_db) {
     toneBad.push("upper harmonics missing (energy above 3 kHz " + tm.above3kDb + " dB < " + TH.above3k_db + " dB)");
@@ -1074,6 +1372,9 @@ export function analyzeAudioBuffers(
         "Onset tempo ratio": tempoOnset === null ? null : Math.round(tempoOnset * 1000) / 1000,
         "Tab sync median (ms)": tabSync ? tabSync.medianMs : null,
         "Tab notes within 120 ms": tabSync ? tabSync.fraction : null,
+        "Attacks/bar ratio (draft/ref)": attackDensityRatio === null ? null : Math.round(attackDensityRatio * 100) / 100,
+        "Median bar offset (ms)": medianOffsetMs,
+        "Drift (ms/bar)": slopeMsPerBar,
       },
     },
     {
@@ -1092,12 +1393,23 @@ export function analyzeAudioBuffers(
         "Approx. loudness": tm.approxLufs,
         "Clip fraction": tm.clipFraction,
         "Dead-air gaps": tm.gaps.length,
+        "Reference above 3 kHz (dB)": tmRef ? tmRef.above3kDb : null,
+        "Reference centroid (Hz)": tmRef ? tmRef.centroidHz : null,
       },
     },
   ];
 
+  const confidence = Math.round(Math.max(0, Math.min(1,
+    0.45 * Math.max(0, Math.min(1, (score - 0.4) / 0.6)) +
+    0.35 * (barMean === null ? 0 : Math.max(0, Math.min(1, (barMean - 0.4) / 0.6))) +
+    0.2 * Math.max(0, 1 - Math.abs(tempoRatio - 1) / 0.15),
+  )) * 100) / 100;
+
   progress(options, "Done", 100);
   return {
+    confidence,
+    drift: { medianOffsetMs, slopeMsPerBar },
+    attackDensityRatio: attackDensityRatio === null ? null : Math.round(attackDensityRatio * 100) / 100,
     result: passed ? "PASS" : "FAIL",
     score: overallScore({
       align: score,
@@ -1137,12 +1449,16 @@ export function reportMarkdown(report: QaReport, names?: { draft?: string; refer
     "**Matched reference window:** " + report.matchedWindow.label,
     "**Key shift:** " + report.keyShiftSemitones + " semitone(s)",
     "**Tempo ratio:** " + report.tempoRatio.toFixed(3),
+    "**Confidence:** " + Math.round(report.confidence * 100) + "%",
+    "**Attack density (draft/ref):** " + (report.attackDensityRatio === null ? "n/a" : report.attackDensityRatio.toFixed(2) + "x"),
     "",
     "## Gates",
     ...report.gates.map((g) => "- **" + g.name + ":** " + g.status.toUpperCase() + " — " + g.summary),
     "",
     "## Bars",
-    ...report.bars.map((b) => "- Bar " + b.bar + " " + b.startLabel + "–" + b.endLabel + " score " + b.score.toFixed(2) + " " + (b.pass ? "ok" : "FAIL")),
+    ...report.bars.map((b) => "- Bar " + b.bar + " " + b.startLabel + "–" + b.endLabel + " score " + b.score.toFixed(2) + " " + (b.pass ? "ok" : "FAIL") +
+      " expected " + (b.expectedNotes.join("/") || "?") + " actual " + (b.actualNotes.join("/") || "?") +
+      " attacks " + b.draftAttacks + "/" + b.refAttacks + " offset " + b.localOffsetMs + "ms"),
   ].filter((l) => l !== "");
   if (report.fixes.length) {
     lines.push("", "## Fix instructions", ...report.fixes.map((f) => "- " + f));
