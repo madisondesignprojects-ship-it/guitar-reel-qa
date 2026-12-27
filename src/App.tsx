@@ -147,7 +147,7 @@ export default function App() {
             </svg>
           </div>
           <div>
-            <h1>Guitar Reels — Audio QA</h1>
+            <h1>Guitar Reel QA</h1>
             <p>Cross-reference draft guitar audio against the real song — runs 100% locally in your browser</p>
           </div>
         </div>
